@@ -4,3 +4,6 @@ numpy
 pynput
 pyperclip
 huggingface_hub
+pyobjc-framework-Cocoa
+pyobjc-framework-Quartz
+pyobjc-framework-ApplicationServices

@@ -5,6 +5,8 @@ from PyInstaller.utils.hooks import collect_all
 mac = sys.platform == "darwin"
 mods = (["mlx", "mlx_whisper", "tiktoken", "scipy", "numba", "llvmlite", "more_itertools"] if mac
         else ["faster_whisper", "ctranslate2", "onnxruntime", "av", "tokenizers"])
+if mac:
+    mods += ["objc", "AppKit", "Foundation", "Quartz", "ApplicationServices"]
 mods += ["huggingface_hub", "sounddevice", "_sounddevice_data", "pyperclip"]
 datas, binaries, hidden = [], [], ["pynput.keyboard._darwin" if mac else "pynput.keyboard._win32",
                                    "pynput.mouse._darwin" if mac else "pynput.mouse._win32"]

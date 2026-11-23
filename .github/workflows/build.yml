@@ -18,7 +18,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: BanglaVoice-Windows-Installer, path: Output/BanglaVoice-Setup.exe }
   mac:
-    runs-on: macos-14   # Apple Silicon
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

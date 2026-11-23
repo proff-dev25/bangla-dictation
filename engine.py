@@ -1,4 +1,4 @@
-"""Speech engine for Bangla Voice: model loading, recording, transcription, pasting."""
+"""Speech engine for Bangla Voice."""
 import json, os, platform, queue, subprocess, sys, threading, time
 from datetime import datetime
 
@@ -13,7 +13,7 @@ IS_WIN = sys.platform == "win32"
 IS_ARM_MAC = IS_MAC and platform.machine() == "arm64"
 SR = 16000
 
-QUALITY = {  # key: (faster-whisper name, mlx repo)
+QUALITY = {
     "fast": ("small", "mlx-community/whisper-small-mlx"),
     "balanced": ("medium", "mlx-community/whisper-medium-mlx"),
     "best": ("large-v3", "mlx-community/whisper-large-v3-mlx"),
@@ -77,12 +77,13 @@ def beep(kind):
 
 def paste_keystroke(kb):
     if IS_MAC:
-        import Quartz  # installed with pynput on macOS
+        import Quartz
         src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
         for down in (True, False):
-            ev = Quartz.CGEventCreateKeyboardEvent(src, 9, down)  # keycode 9 = V
+            ev = Quartz.CGEventCreateKeyboardEvent(src, 9, down)  # 9 = V
             Quartz.CGEventSetFlags(ev, Quartz.kCGEventFlagMaskCommand)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+            time.sleep(0.02)
     else:
         with kb.pressed(keyboard.Key.ctrl):
             kb.press("v"); kb.release("v")
@@ -93,15 +94,20 @@ class Engine:
         self.events = events
         self.cfg = load_config()
         self.ready = False
+        self.busy = False
         self.recording = False
         self.frames, self.stream = [], None
+        self.level, self.peak = 0.0, 0.0
+        self.rec_t0 = 0.0
         self.jobs = queue.Queue()
         self.kb = keyboard.Controller()
         self.backend = None
-        self.lock = threading.Lock()
 
-    def emit(self, kind, val):
+    def emit(self, kind, val=None):
         self.events.put((kind, val))
+
+    def state(self, name, msg=""):
+        self.emit("state", (name, msg))
 
     # ---------- startup
     def start(self):
@@ -112,28 +118,28 @@ class Engine:
             self.hk = keyboard.GlobalHotKeys({
                 c["hotkey_record"]: self.toggle,
                 c["hotkey_language"]: self.cycle_language,
-                c["hotkey_quit"]: lambda: self.emit("quit", None)})
+                c["hotkey_quit"]: lambda: self.emit("quit")})
             self.hk.start()
         except Exception as e:
-            self.emit("error", f"Hotkeys failed: {e}")
+            self.state("error", f"Hotkeys failed: {e}")
 
     def _load_model(self):
         self.ready = False
         fw_name, mlx_repo = QUALITY[self.cfg["quality"]]
         try:
-            self.emit("status", "Downloading speech model (one time only, may take several minutes)…")
+            self.state("loading", "Downloading speech model (first time only, can take 10-30 min)…")
             if IS_ARM_MAC:
                 from huggingface_hub import snapshot_download
                 import mlx_whisper
                 snapshot_download(mlx_repo)
-                self.emit("status", "Loading model…")
+                self.state("loading", "Loading model…")
                 self.mlx, self.model_ref, self.backend = mlx_whisper, mlx_repo, "mlx"
                 mlx_whisper.transcribe(np.zeros(SR, dtype=np.float32), path_or_hf_repo=mlx_repo)
             else:
                 from faster_whisper import WhisperModel
                 from faster_whisper.utils import download_model
                 path = download_model(fw_name)
-                self.emit("status", "Loading model…")
+                self.state("loading", "Loading model…")
                 try:
                     import ctranslate2
                     cuda = ctranslate2.get_cuda_device_count() > 0
@@ -146,9 +152,9 @@ class Engine:
                     self.model = WhisperModel(path, device="cpu", compute_type="int8")
                 self.backend = "fw"
             self.ready = True
-            self.emit("status", "Ready — press the hotkey and speak")
+            self.state("ready")
         except Exception as e:
-            self.emit("error", f"Model error: {e}. Check internet connection (needed once).")
+            self.state("error", f"Model error: {e}. Check internet (needed once).")
 
     def reload_model(self):
         threading.Thread(target=self._load_model, daemon=True).start()
@@ -165,23 +171,42 @@ class Engine:
         self.set_language(code); self.emit("lang", code)
 
     # ---------- recording
+    def _cb(self, indata, frames, t, status):
+        self.frames.append(indata.copy())
+        lv = float(np.sqrt(np.mean(indata ** 2)))
+        self.level = lv
+        self.peak = max(self.peak, lv)
+
     def toggle(self):
         if not self.ready:
-            self.emit("status", "Model is still loading, please wait…"); return
+            self.state("loading", "Model is still loading, please wait…"); return
+        if self.busy:
+            return
         if not self.recording:
             try:
-                self.frames = []
-                self.stream = sd.InputStream(samplerate=SR, channels=1, dtype="float32",
-                                             callback=lambda d, f, t, s: self.frames.append(d.copy()))
+                self.frames, self.peak, self.level = [], 0.0, 0.0
+                self.stream = sd.InputStream(samplerate=SR, channels=1, dtype="float32", callback=self._cb)
                 self.stream.start()
             except Exception as e:
-                self.emit("error", f"Microphone problem: {e}"); return
-            self.recording = True; beep("start"); self.emit("status", "● Recording… press hotkey again to stop")
+                self.state("error", f"Microphone problem: {e}"); return
+            self.recording = True
+            self.rec_t0 = time.time()
+            beep("start"); self.state("recording")
         else:
             self.recording = False
-            self.stream.stop(); self.stream.close()
+            try:
+                self.stream.stop(); self.stream.close()
+            except Exception:
+                pass
+            self.level = 0.0
             audio = np.concatenate(self.frames).flatten() if self.frames else np.zeros(0, np.float32)
-            beep("stop"); self.emit("status", "Converting to text…")
+            beep("stop")
+            if self.peak < 0.002:
+                self.state("error", "No sound from the microphone. Allow Microphone for BanglaVoice "
+                                    "(System Settings > Privacy & Security > Microphone), then restart the app.")
+                return
+            self.busy = True
+            self.state("converting")
             self.jobs.put((audio, self.cfg["language"]))
 
     # ---------- transcription
@@ -205,28 +230,30 @@ class Engine:
         while True:
             audio, lang = self.jobs.get()
             try:
-                if len(audio) < SR * 0.4 or float(np.sqrt(np.mean(audio ** 2))) < 0.003:
-                    self.emit("status", "Ready (nothing heard)"); continue
-                text = self._transcribe(audio, lang)
+                text = self._transcribe(audio, lang) if len(audio) > SR * 0.3 else ""
                 for k, v in self.cfg.get("replacements", {}).items():
                     text = text.replace(k, v)
                 text = text.strip()
                 if text:
-                    self._insert(text + " ")
                     self.emit("text", text)
+                    self._insert(text + " ")
                     if self.cfg.get("log"):
                         with open(os.path.join(app_dir(), "dictation_log.txt"), "a", encoding="utf-8") as f:
                             f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S}\t{lang}\t{text}\n")
-                self.emit("status", "Ready — press the hotkey and speak")
+                    self.state("ready")
+                else:
+                    self.state("ready", "Could not understand any speech. Speak clearly and closer to the mic.")
             except Exception as e:
-                self.emit("error", f"Error: {e}")
+                self.state("error", f"Error: {e}")
+            finally:
+                self.busy = False
 
     def _insert(self, text):
-        try:
-            old = pyperclip.paste()
-        except Exception:
-            old = None
-        pyperclip.copy(text); time.sleep(0.05)
-        paste_keystroke(self.kb); time.sleep(0.3)
-        if old is not None:
-            pyperclip.copy(old)
+        pyperclip.copy(text)  # stays in clipboard so Cmd/Ctrl+V also works manually
+        evt = threading.Event()
+        self.emit("prepare_paste", evt)      # UI returns focus to the other app
+        evt.wait(2.0)
+        time.sleep(0.5 if IS_MAC else 0.25)
+        paste_keystroke(self.kb)
+        time.sleep(0.3)
+        self.emit("after_paste")
