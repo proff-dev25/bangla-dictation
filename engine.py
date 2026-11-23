@@ -41,6 +41,9 @@ DEFAULTS = {
     "glossary": [],
     "replacements": {},
     "log": True,
+    "engine": "local",                 # local | cloud
+    "elevenlabs_key": "",
+    "elevenlabs_model": "scribe_v2",
     "prompt_bn": "এটি একটি গ্রাহক সেবা কেন্দ্রের কথোপকথন। গ্রাহকের অভিযোগ, অনুরোধ এবং সমাধান নিয়ে আলোচনা।",
     "prompt_en": "Customer support conversation about complaints, requests and resolutions.",
 }
@@ -125,6 +128,13 @@ class Engine:
 
     def _load_model(self):
         self.ready = False
+        if self.cfg.get("engine") == "cloud":
+            self.ready = True
+            if self.cfg.get("elevenlabs_key", "").strip():
+                self.state("ready")
+            else:
+                self.state("error", "Cloud engine needs an API key. Click Settings and paste your ElevenLabs key.")
+            return
         fw_name, mlx_repo = QUALITY[self.cfg["quality"]]
         try:
             self.state("loading", "Downloading speech model (first time only, can take 10-30 min)…")
@@ -163,6 +173,9 @@ class Engine:
     def set_language(self, code):
         self.cfg["language"] = code; save_config(self.cfg)
 
+    def set_engine(self, name):
+        self.cfg["engine"] = name; save_config(self.cfg); self.reload_model()
+
     def set_quality(self, key):
         self.cfg["quality"] = key; save_config(self.cfg); self.reload_model()
 
@@ -181,6 +194,10 @@ class Engine:
         if not self.ready:
             self.state("loading", "Model is still loading, please wait…"); return
         if self.busy:
+            return
+        if (not self.recording and self.cfg.get("engine") == "cloud"
+                and not self.cfg.get("elevenlabs_key", "").strip()):
+            self.state("error", "Cloud engine needs an API key. Click Settings and paste your ElevenLabs key.")
             return
         if not self.recording:
             try:
@@ -215,7 +232,36 @@ class Engine:
         gl = [g for g in self.cfg.get("glossary", []) if g.strip()]
         return p + (" " + ", ".join(gl) if gl else "")
 
+    def _cloud(self, audio, lang):
+        import io, wave, requests
+        key = self.cfg.get("elevenlabs_key", "").strip()
+        pcm = (np.clip(audio, -1, 1) * 32767).astype(np.int16)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR); w.writeframes(pcm.tobytes())
+        wav = buf.getvalue()
+        models = [self.cfg.get("elevenlabs_model", "scribe_v2")]
+        if "scribe_v1" not in models:
+            models.append("scribe_v1")
+        last = ""
+        for m in models:
+            data = {"model_id": m, "tag_audio_events": "false"}
+            if lang == "bn":
+                data["language_code"] = "ben"
+            elif lang == "en":
+                data["language_code"] = "eng"
+            r = requests.post("https://api.elevenlabs.io/v1/speech-to-text", headers={"xi-api-key": key},
+                              data=data, files={"file": ("audio.wav", wav, "audio/wav")}, timeout=120)
+            if r.status_code == 200:
+                return r.json().get("text", "").strip()
+            if r.status_code in (401, 403):
+                raise RuntimeError("ElevenLabs rejected the API key (check the key and that Speech-to-Text is allowed).")
+            last = f"{r.status_code}: {r.text[:200]}"
+        raise RuntimeError(f"ElevenLabs error {last}")
+
     def _transcribe(self, audio, lang):
+        if self.cfg.get("engine") == "cloud":
+            return self._cloud(audio, lang)
         code = None if lang == "auto" else lang
         prompt = self._prompt("en" if lang == "en" else "bn")
         if self.backend == "mlx":

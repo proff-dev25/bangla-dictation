@@ -3,6 +3,7 @@ sounddevice
 numpy
 pynput
 pyperclip
+requests
 huggingface_hub
 pyobjc-framework-Cocoa
 pyobjc-framework-Quartz

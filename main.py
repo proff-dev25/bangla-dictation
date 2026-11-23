@@ -85,7 +85,16 @@ class UI:
             ttk.Radiobutton(f, text=text, value=val, variable=self.lang,
                             command=lambda: self.engine.set_language(self.lang.get())).pack(side="left", padx=8, pady=4)
 
-        f = ttk.LabelFrame(self.root, text="Accuracy / speed"); f.pack(fill="x", **P)
+        f = ttk.LabelFrame(self.root, text="Speech engine"); f.pack(fill="x", **P)
+        self.eng_var = tk.StringVar(value=c.get("engine", "local"))
+        ttk.Radiobutton(f, text="Cloud - ElevenLabs (much better Bangla; needs internet + API key)",
+                        value="cloud", variable=self.eng_var,
+                        command=lambda: self.engine.set_engine("cloud")).pack(anchor="w", padx=8, pady=(4, 0))
+        ttk.Radiobutton(f, text="Offline - free, private (Bangla accuracy is poor)",
+                        value="local", variable=self.eng_var,
+                        command=lambda: self.engine.set_engine("local")).pack(anchor="w", padx=8, pady=(0, 4))
+
+        f = ttk.LabelFrame(self.root, text="Offline model size"); f.pack(fill="x", **P)
         inv = {v: k for k, v in QUALITY_LABELS.items()}
         self.q = tk.StringVar(value=inv[c["quality"]])
         cb = ttk.Combobox(f, textvariable=self.q, values=list(QUALITY_LABELS), state="readonly")
@@ -211,7 +220,7 @@ class UI:
 
     # ---------- settings window
     def open_settings(self):
-        w = tk.Toplevel(self.root); w.title("Settings"); w.geometry("420x420")
+        w = tk.Toplevel(self.root); w.title("Settings"); w.geometry("440x560")
         c = self.engine.cfg
         tk.Label(w, text="Company words (one per line):").pack(anchor="w", padx=12, pady=(10, 0))
         gl = tk.Text(w, height=6); gl.pack(fill="x", padx=12)
@@ -220,7 +229,14 @@ class UI:
         rp = tk.Text(w, height=6); rp.pack(fill="x", padx=12)
         rp.insert("1.0", "\n".join(f"{k}={v}" for k, v in c["replacements"].items()))
 
+        tk.Label(w, text="ElevenLabs API key (for Cloud engine):").pack(anchor="w", padx=12, pady=(10, 0))
+        key = tk.Entry(w, show="•"); key.pack(fill="x", padx=12)
+        key.insert(0, c.get("elevenlabs_key", ""))
+        tk.Label(w, text="Cloud sends your voice recordings to ElevenLabs servers.", fg="#c77d00").pack(anchor="w", padx=12)
+
         def save():
+            nk = key.get().strip()
+            c["elevenlabs_key"] = nk
             c["glossary"] = [l.strip() for l in gl.get("1.0", "end").splitlines() if l.strip()]
             rep = {}
             for l in rp.get("1.0", "end").splitlines():
@@ -229,7 +245,12 @@ class UI:
                     if k.strip():
                         rep[k.strip()] = v.strip()
             c["replacements"] = rep
-            save_config(c); w.destroy()
+            save_config(c)
+            if nk and c.get("engine") != "cloud":
+                self.eng_var.set("cloud"); self.engine.set_engine("cloud")
+            elif nk:
+                self.engine.reload_model()
+            w.destroy()
         ttk.Button(w, text="Save", command=save).pack(pady=12)
 
     def quit(self):
