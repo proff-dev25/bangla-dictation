@@ -1,0 +1,33 @@
+name: Build installers
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - run: pip install -r requirements-windows.txt pyinstaller
+      - run: pyinstaller build.spec --noconfirm
+      - run: choco install innosetup -y
+      - run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with: { name: BanglaVoice-Windows-Installer, path: Output/BanglaVoice-Setup.exe }
+  mac:
+    runs-on: macos-14   # Apple Silicon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - run: pip install -r requirements-mac.txt pyinstaller
+      - run: pyinstaller build.spec --noconfirm
+      - run: codesign --force --deep --sign - dist/BanglaVoice.app
+      - run: |
+          mkdir dmgroot && cp -R dist/BanglaVoice.app dmgroot/ && ln -s /Applications dmgroot/Applications
+          hdiutil create -volname "Bangla Voice" -srcfolder dmgroot -ov -format UDZO BanglaVoice-Mac.dmg
+      - uses: actions/upload-artifact@v4
+        with: { name: BanglaVoice-Mac-Installer, path: BanglaVoice-Mac.dmg }
